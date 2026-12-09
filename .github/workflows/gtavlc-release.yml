@@ -1,0 +1,89 @@
+name: GTAVLC Linux x86 Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. v1.6.7.3218-gtavlc.1)
+        required: true
+        default: v1.6.7.3218-gtavlc.1
+  push:
+    tags:
+      - "v*-gtavlc.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set ownership
+        run: chown -R $(id -u):$(id -g) "$PWD"
+
+      - name: Restore conan cache
+        id: conan-cache
+        uses: actions/cache@v4
+        with:
+          path: docker/conan2/p
+          key: gtavlc-conan-linux-x86-static-${{ hashFiles('CMakeLists.txt', 'lib/CMakeLists.txt', 'SDK/CMakeLists.txt', 'SDK/lib/cmake-conan/conan.cmake', 'SDK/lib/cmake-conan/conan-omp.cmake') }}
+
+      - name: Build open.mp Linux x86 (static OpenSSL)
+        run: |
+          cd docker
+          CONFIG=RelWithDebInfo UBUNTU_VERSION=18.04 BUILD_SHARED=false BUILD_SERVER=1 BUILD_TOOLS=0 TARGET_BUILD_ARCH=x86 ./build.sh
+
+      - name: Package open.mp-linux-x86.tar.gz with qawno includes
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$PWD/docker/build/Output/RelWithDebInfo"
+          # Merge official qawno includes from v1.6.7.3218 and append GTAVLC custom vehicle natives.
+          curl -fsSL "https://github.com/openmultiplayer/open.mp/releases/download/v1.6.7.3218/open.mp-linux-x86.tar.gz" -o /tmp/upstream.tar.gz
+          mkdir -p /tmp/upstream
+          tar xzf /tmp/upstream.tar.gz -C /tmp/upstream
+          sudo rm -rf "$OUT_DIR/Server/qawno"
+          sudo cp -R /tmp/upstream/Server/qawno "$OUT_DIR/Server/qawno"
+          sudo tee -a "$OUT_DIR/Server/qawno/include/omp_models.inc" >/dev/null <<'EOF'
+
+          // GTAVLC fork: AddCustomVehicle natives (custom vehicle IDs 30001..35000)
+          native bool:AddCustomVehicle(baseid, newid, const dff[], const textureLibrary[]);
+          native bool:IsValidCustomVehicleModel(modelid);
+          native GetCustomVehicleBaseModel(modelid);
+          native bool:SetPlayerCustomVehicles(playerid, bool:enable);
+          native bool:GetPlayerCustomVehicles(playerid);
+          EOF
+          sudo tee -a "$OUT_DIR/Server/qawno/include/omp_vehicle.inc" >/dev/null <<'EOF'
+
+          // GTAVLC fork: resolves custom vehicle model IDs (30001..35000) back to base GTA:SA model (400..611)
+          native GetVehicleBaseModel(vehicleid);
+          EOF
+          cd "$OUT_DIR"
+          sudo tar -czf "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" Server
+          sha256sum "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" > "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256"
+          cat "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" \
+              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" \
+              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256" --clobber
+          else
+            gh release create "$RELEASE_TAG" \
+              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" \
+              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256" \
+              --title "GTAVLC open.mp $RELEASE_TAG (AddCustomVehicle)" \
+              --notes "Fork of open.mp v1.6.7.3218 adding ABI-safe AddCustomVehicle (30001..35000) with graceful baseid fallback for non-capable clients."
+          fi

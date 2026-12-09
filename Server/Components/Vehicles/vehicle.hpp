@@ -220,7 +220,7 @@ public:
 		if (spawnData.colour1 == -1 || spawnData.colour2 == -1)
 		{
 			int ignore;
-			getRandomVehicleColour(spawnData.modelID, spawnData.colour1 == -1 ? spawnData.colour1 : ignore, spawnData.colour2 == -1 ? spawnData.colour2 : ignore);
+			getRandomVehicleColour(getBaseModel(), spawnData.colour1 == -1 ? spawnData.colour1 : ignore, spawnData.colour2 == -1 ? spawnData.colour2 : ignore);
 		}
 	}
 
@@ -374,7 +374,8 @@ public:
 			return;
 		}
 
-		if (spawnData.modelID != 538 && spawnData.modelID != 537)
+		const int baseModel = getBaseModel();
+		if (baseModel != 538 && baseModel != 537)
 		{
 			return;
 		}
@@ -393,7 +394,7 @@ public:
 
 	bool isTrainCarriage()
 	{
-		const int model = getModel();
+		const int model = getBaseModel();
 		return (model == 569 || model == 570);
 	}
 
@@ -420,6 +421,9 @@ public:
 	{
 		return spawnData.modelID;
 	}
+
+	/// Resolves custom vehicle model IDs (30001..35000) to their base GTA:SA vehicle model (400..611).
+	int getBaseModel() const;
 
 	/// Gets the current landing gear state from a ID_VEHICLE_SYNC packet from the latest driver.
 	uint8_t getLandingGearState() override

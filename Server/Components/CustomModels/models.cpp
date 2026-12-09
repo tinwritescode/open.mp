@@ -18,6 +18,7 @@
 #include "utils.hpp"
 
 static auto rAddCharModel = std::regex(R"(AddCharModel\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
+static auto rAddCustomVehicle = std::regex(R"(AddCustomVehicle\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
 static auto rAddSimpleModel = std::regex(R"(AddSimpleModel\s*\(\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
 static auto rAddSimpleModelTimed = std::regex(R"(AddSimpleModelTimed\s*\(\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*;*)");
 static auto rUri = std::regex("[A-Za-z0-9-._~:/?#\\[\\]@!$&'()*+,;=]+"); // very loose interpretation of rfc3986
@@ -79,7 +80,9 @@ public:
 		modelInfo.timeOff = timeOff_;
 	}
 
-	const int32_t getId() { return newId_; }
+	const int32_t getId() const { return newId_; }
+	ModelType getType() const { return type_; }
+	int32_t getBaseId() const { return baseId_; }
 };
 
 class WebServer
@@ -236,6 +239,7 @@ class PlayerCustomModelsData final : public IPlayerCustomModelsData
 private:
 	IPlayer& player;
 	uint32_t skin_ = 0;
+	bool customVehicles_ = false;
 	std::pair<ModelDownloadType, uint32_t> requestedFile_;
 
 public:
@@ -271,9 +275,20 @@ public:
 		return true;
 	}
 
+	bool supportsCustomVehicles() const override
+	{
+		return customVehicles_;
+	}
+
+	void setSupportsCustomVehicles(bool supported) override
+	{
+		customVehicles_ = supported;
+	}
+
 	void reset() override
 	{
 		skin_ = 0;
+		customVehicles_ = false;
 		requestedFile_ = { ModelDownloadType::NONE, 0 };
 	}
 
@@ -293,6 +308,7 @@ private:
 
 	std::vector<ModelInfo*> storage;
 	FlatHashMap<uint32_t, uint16_t> baseModels;
+	FlatHashMap<int32_t, int32_t> customVehicleBases;
 	FlatHashMap<uint32_t, std::pair<ModelDownloadType, ModelInfo*>> checksums;
 
 	bool enabled = true;
@@ -527,6 +543,10 @@ public:
 				{
 					addCustomModel(ModelType::Skin, std::atoi(match[2].str().c_str()), std::atoi(match[1].str().c_str()), match[3].str(), match[4].str());
 				}
+				else if (std::regex_match(line, match, rAddCustomVehicle))
+				{
+					addCustomModel(ModelType::Vehicle, std::atoi(match[2].str().c_str()), std::atoi(match[1].str().c_str()), match[3].str(), match[4].str());
+				}
 				else if (std::regex_match(line, match, rAddSimpleModel))
 				{
 					addCustomModel(ModelType::Object, std::atoi(match[3].str().c_str()), std::atoi(match[2].str().c_str()), match[4].str(), match[5].str(), std::atoi(match[1].str().c_str()));
@@ -608,6 +628,8 @@ public:
 			return false;
 		else if (type == ModelType::Object && !(id >= MIN_CUSTOM_OBJECT_ID && id <= MAX_CUSTOM_OBJECT_ID))
 			return false;
+		else if (type == ModelType::Vehicle && (!(id >= MIN_CUSTOM_VEHICLE_ID && id <= MAX_CUSTOM_VEHICLE_ID) || baseId < 400 || baseId > 611))
+			return false;
 		else if (baseModels.find(id) != baseModels.end())
 		{
 			// Sadly this error will be displayed on gmx. Dunno what do about it.
@@ -641,16 +663,30 @@ public:
 		if (!model)
 			return false;
 
-		auto size = storage.size() - 1;
-		NetCode::RPC::ModelRequest modelInfo(size - 1, size);
-		model->write(modelInfo);
-
-		for (IPlayer* player : players->entries())
+		if (type != ModelType::Vehicle)
 		{
-			if (player->getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
-				continue;
+			size_t dlCount = 0;
+			for (const auto* entry : storage)
+			{
+				if (entry && entry->getType() != ModelType::Vehicle)
+					++dlCount;
+			}
+			const auto idx = dlCount > 0 ? dlCount - 1 : 0;
+			NetCode::RPC::ModelRequest modelInfo(idx, dlCount);
+			model->write(modelInfo);
 
-			PacketHelper::send(modelInfo, *player);
+			for (IPlayer* player : players->entries())
+			{
+				if (player->getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
+					continue;
+
+				PacketHelper::send(modelInfo, *player);
+			}
+		}
+		else
+		{
+			customVehicleBases.emplace(id, baseId);
+			core->logLn(LogLevel::Message, "[artwork:info] Registered custom vehicle %d (base %d): %.*s / %.*s", id, baseId, PRINT_VIEW(dffName), PRINT_VIEW(txdName));
 		}
 
 		baseModels.emplace(id, baseId);
@@ -700,11 +736,19 @@ public:
 		if (player.getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
 			return;
 
-		const auto modelsCount = storage.size();
-		for (auto i = 0; i != modelsCount; ++i)
+		size_t dlModelsCount = 0;
+		for (const auto* entry : storage)
 		{
-			NetCode::RPC::ModelRequest modelInfo(i, modelsCount);
-			storage[i]->write(modelInfo);
+			if (entry && entry->getType() != ModelType::Vehicle)
+				++dlModelsCount;
+		}
+		size_t sentIdx = 0;
+		for (const auto* entry : storage)
+		{
+			if (!entry || entry->getType() == ModelType::Vehicle)
+				continue;
+			NetCode::RPC::ModelRequest modelInfo(sentIdx++, dlModelsCount);
+			entry->write(modelInfo);
 			PacketHelper::send(modelInfo, player);
 		}
 
@@ -762,6 +806,17 @@ public:
 			return true;
 		}
 		return false;
+	}
+
+	int32_t getCustomVehicleBaseModel(int32_t modelId) const override
+	{
+		const auto itr = customVehicleBases.find(modelId);
+		return itr != customVehicleBases.end() ? itr->second : 0;
+	}
+
+	bool isValidCustomVehicleModel(int32_t modelId) const override
+	{
+		return customVehicleBases.find(modelId) != customVehicleBases.end();
 	}
 };
 
