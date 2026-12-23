@@ -9,6 +9,7 @@
 #pragma once
 
 #include "vehicle.hpp"
+#include <Server/Components/CustomModels/custommodels.hpp>
 #include <Server/Components/Vehicles/vehicle_components.hpp>
 #include <Server/Components/Vehicles/vehicle_models.hpp>
 #include <Server/Components/Vehicles/vehicles.hpp>
@@ -20,6 +21,7 @@ class VehiclesComponent final : public IVehiclesComponent, public CoreEventHandl
 {
 private:
 	ICore* core = nullptr;
+	ICustomModelsComponent* modelsComponent = nullptr;
 	MarkedPoolStorage<Vehicle, IVehicle, 1, VEHICLE_POOL_SIZE> storage;
 	DefaultEventDispatcher<VehicleEventHandler> eventDispatcher;
 	StaticArray<uint8_t, MAX_VEHICLE_MODELS> preloadModels;
@@ -189,7 +191,7 @@ private:
 
 			case VehicleSCMEvent_AddComponent:
 			{
-				if (!isValidComponentForVehicleModel(vehicle.getModel(), scmEvent.Arg1))
+				if (!isValidComponentForVehicleModel(self.resolveBaseModel(vehicle.getModel()), scmEvent.Arg1))
 				{
 					break;
 				}
@@ -364,6 +366,36 @@ public:
 		deathRespawnDelay = core->getConfig().getInt("game.vehicle_respawn_time");
 	}
 
+	void onInit(IComponentList* components) override
+	{
+		modelsComponent = components->queryComponent<ICustomModelsComponent>();
+	}
+
+	void onFree(IComponent* component) override
+	{
+		if (component == modelsComponent)
+		{
+			modelsComponent = nullptr;
+		}
+	}
+
+	int resolveBaseModel(int modelID) const
+	{
+		if (isValidVehicleModel(modelID))
+		{
+			return modelID;
+		}
+		if (modelsComponent)
+		{
+			const int base = modelsComponent->getCustomVehicleBaseModel(modelID);
+			if (isValidVehicleModel(base))
+			{
+				return base;
+			}
+		}
+		return 0;
+	}
+
 	void onPlayerConnect(IPlayer& player) override
 	{
 		player.addExtension(new PlayerVehicleData(player), true);
@@ -386,17 +418,18 @@ public:
 
 	IVehicle* create(bool isStatic, int modelID, Vector3 position, float Z, int colour1, int colour2, Seconds respawnDelay, bool addSiren) override
 	{
-		if (!isValidVehicleModel(modelID))
+		const int baseModel = resolveBaseModel(modelID);
+		if (baseModel == 0)
 		{
 			return nullptr;
 		}
-		if (!isStatic && (modelID == 538 || modelID == 537 || modelID == 449))
+		if (!isStatic && (baseModel == 538 || baseModel == 537 || baseModel == 449))
 		{
 			return nullptr;
 		}
 
 		IVehicle* ret = nullptr;
-		if (modelID == 538 || modelID == 537)
+		if (baseModel == 538 || baseModel == 537)
 		{
 			auto findConsecutiveFreeIds = [&](size_t count)
 			{
@@ -437,7 +470,7 @@ public:
 				return nullptr;
 			}
 
-			int carridgeModel = modelID == 538 ? 570 : 569;
+			int carridgeModel = baseModel == 538 ? 570 : 569;
 			ret->addCarriage(createWithMustHint(startId + 1, VehicleSpawnData { respawnDelay, carridgeModel, position, Z, colour1, colour2, 0 }), 0);
 			ret->addCarriage(createWithMustHint(startId + 2, VehicleSpawnData { respawnDelay, carridgeModel, position, Z, colour1, colour2, 0 }), 1);
 			ret->addCarriage(createWithMustHint(startId + 3, VehicleSpawnData { respawnDelay, carridgeModel, position, Z, colour1, colour2, 0 }), 2);
@@ -456,7 +489,11 @@ public:
 
 		if (vehicle)
 		{
-			++preloadModels[data.modelID - 400];
+			const int baseModel = resolveBaseModel(data.modelID);
+			if (baseModel >= 400 && baseModel < 400 + MAX_VEHICLE_MODELS)
+			{
+				++preloadModels[baseModel - 400];
+			}
 
 			static bool delay_warn = false;
 			if (!delay_warn && data.respawnDelay == Seconds(0))
@@ -481,7 +518,11 @@ public:
 		IVehicle* vehicle = storage.get(vehicleId);
 		if (vehicle)
 		{
-			++preloadModels[data.modelID - 400];
+			const int baseModel = resolveBaseModel(data.modelID);
+			if (baseModel >= 400 && baseModel < 400 + MAX_VEHICLE_MODELS)
+			{
+				++preloadModels[baseModel - 400];
+			}
 
 			static bool delay_warn = false;
 			if (!delay_warn && data.respawnDelay == Seconds(0))
@@ -520,13 +561,17 @@ public:
 		{
 			Vehicle& vehicle = *vehiclePtr;
 
-			int veh_model = vehicle.getModel();
+			int veh_model = resolveBaseModel(vehicle.getModel());
 			if (veh_model == 538 || veh_model == 537)
 			{
 				for (IVehicle* c : vehicle.getCarriages())
 				{
 					Vehicle* carriage = static_cast<Vehicle*>(c);
-					--preloadModels[carriage->getModel() - 400];
+					const int carriageBase = resolveBaseModel(carriage->getModel());
+					if (carriageBase >= 400 && carriageBase < 400 + MAX_VEHICLE_MODELS)
+					{
+						--preloadModels[carriageBase - 400];
+					}
 					carriage->destream();
 					storage.release(carriage->poolID, false);
 				}
@@ -538,8 +583,8 @@ public:
 				int carriageId = vehicle.getID();
 				for (auto veh : storage)
 				{
-					int veh_model = veh->getModel();
-					if (veh_model == 538 || veh_model == 537)
+					int otherBase = resolveBaseModel(veh->getModel());
+					if (otherBase == 538 || otherBase == 537)
 					{
 						for (IVehicle* c : veh->getCarriages())
 						{
@@ -556,7 +601,10 @@ public:
 				return;
 			}
 
-			--preloadModels[veh_model - 400];
+			if (veh_model >= 400 && veh_model < 400 + MAX_VEHICLE_MODELS)
+			{
+				--preloadModels[veh_model - 400];
+			}
 			vehiclePtr->destream();
 			storage.release(index, false);
 		}
@@ -616,7 +664,7 @@ public:
 				{
 
 					// Trains shouldn't be respawned.
-					const int model = vehicle->getModel();
+					const int model = resolveBaseModel(vehicle->getModel());
 					if (model == 537 || model == 538 || model == 570 || model == 569 || model == 449)
 					{
 						continue;
@@ -699,7 +747,7 @@ public:
 				Vehicle* vehicle = static_cast<Vehicle*>(v);
 
 				// Trains carriages are created/destroyed by client.
-				const int model = vehicle->getModel();
+				const int model = resolveBaseModel(vehicle->getModel());
 				if (model == 569 || model == 570)
 				{
 					continue;

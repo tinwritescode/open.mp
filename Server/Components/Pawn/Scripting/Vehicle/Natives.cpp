@@ -13,6 +13,23 @@
 #include <Server/Components/Vehicles/vehicle_seats.hpp>
 #include <sdk.hpp>
 
+static int resolveVehicleBaseModel(int modelid)
+{
+	if (Impl::isValidVehicleModel(modelid))
+	{
+		return modelid;
+	}
+	if (auto models = PawnManager::Get()->models)
+	{
+		const int base = models->getCustomVehicleBaseModel(modelid);
+		if (Impl::isValidVehicleModel(base))
+		{
+			return base;
+		}
+	}
+	return modelid;
+}
+
 SCRIPT_API(CreateVehicle, int(int modelid, Vector3 pos, float rotation, int colour1, int colour2, int respawnDelay))
 {
 	bool addSiren = false;
@@ -36,7 +53,7 @@ SCRIPT_API(CreateVehicle, int(int modelid, Vector3 pos, float rotation, int colo
 
 SCRIPT_API(GetVehicleSeats, int(int modelid))
 {
-	return Impl::getVehiclePassengerSeats(modelid);
+	return Impl::getVehiclePassengerSeats(resolveVehicleBaseModel(modelid));
 }
 
 SCRIPT_API(DestroyVehicle, bool(IVehicle& vehicle))
@@ -272,6 +289,11 @@ SCRIPT_API(GetVehicleModel, int(IVehicle& vehicle))
 	return vehicle.getModel();
 }
 
+SCRIPT_API(GetVehicleBaseModel, int(IVehicle& vehicle))
+{
+	return resolveVehicleBaseModel(vehicle.getModel());
+}
+
 SCRIPT_API(GetVehicleComponentInSlot, int(IVehicle& vehicle, int slot))
 {
 	return vehicle.getComponentInSlot(slot);
@@ -284,12 +306,12 @@ SCRIPT_API(GetVehicleComponentType, int(int componentid))
 
 SCRIPT_API(VehicleCanHaveComponent, bool(int modelid, int componentid))
 {
-	return Impl::isValidComponentForVehicleModel(modelid, componentid);
+	return Impl::isValidComponentForVehicleModel(resolveVehicleBaseModel(modelid), componentid);
 }
 
 SCRIPT_API(GetRandomCarColPair, bool(int modelid, int& colour1, int& colour2, int& colour3, int& colour4))
 {
-	getRandomVehicleColour(modelid, colour1, colour2, colour3, colour4);
+	getRandomVehicleColour(resolveVehicleBaseModel(modelid), colour1, colour2, colour3, colour4);
 	return true;
 }
 
@@ -336,7 +358,7 @@ SCRIPT_API(UpdateVehicleDamageStatus, bool(IVehicle& vehicle, int panels, int do
 
 SCRIPT_API(GetVehicleModelInfo, bool(int vehiclemodel, int infotype, Vector3& pos))
 {
-	return getVehicleModelInfo(vehiclemodel, VehicleModelInfoType(infotype), pos);
+	return getVehicleModelInfo(resolveVehicleBaseModel(vehiclemodel), VehicleModelInfoType(infotype), pos);
 }
 
 SCRIPT_API(SetVehicleVirtualWorld, bool(IVehicle& vehicle, int virtualWorld))
@@ -662,7 +684,7 @@ SCRIPT_API_FAILRET(GetVehicleOccupant, INVALID_PLAYER_ID, int(IVehicle& vehicle,
 
 SCRIPT_API(GetVehicleMaxPassengers, int(int model))
 {
-	return Impl::getVehiclePassengerSeats(model);
+	return Impl::getVehiclePassengerSeats(resolveVehicleBaseModel(model));
 }
 
 SCRIPT_API(CountVehicleOccupants, int(IVehicle& vehicle))

@@ -113,3 +113,64 @@ SCRIPT_API(GetCustomModelPath, bool(int modelId, OutputOnlyString& dffPath, Outp
 
 	return status;
 }
+
+SCRIPT_API(AddCustomVehicle, bool(int baseid, int newid, std::string const& dff, std::string const& textureLibrary))
+{
+	auto models = PawnManager::Get()->models;
+	if (!models)
+	{
+		return false;
+	}
+	return models->addCustomModel(ModelType::Vehicle, newid, baseid, dff, textureLibrary);
+}
+
+SCRIPT_API(IsValidCustomVehicleModel, bool(int modelid))
+{
+	auto models = PawnManager::Get()->models;
+	if (!models)
+	{
+		return false;
+	}
+	return models->isValidCustomVehicleModel(modelid);
+}
+
+SCRIPT_API(GetCustomVehicleBaseModel, int(int modelid))
+{
+	auto models = PawnManager::Get()->models;
+	if (!models)
+	{
+		return 0;
+	}
+	return models->getCustomVehicleBaseModel(modelid);
+}
+
+SCRIPT_API(SetPlayerCustomVehicles, bool(IPlayer& player, bool enable))
+{
+	IPlayerCustomModelsData* data = queryExtension<IPlayerCustomModelsData>(player);
+	if (!data)
+	{
+		return false;
+	}
+	const bool prev = data->supportsCustomVehicles();
+	data->setSupportsCustomVehicles(enable);
+	if (prev != enable)
+	{
+		if (auto vehicles = PawnManager::Get()->vehicles)
+		{
+			for (IVehicle* veh : *vehicles)
+			{
+				if (veh && veh->getModel() >= MIN_CUSTOM_VEHICLE_ID && veh->isStreamedInForPlayer(player))
+				{
+					veh->streamOutForPlayer(player);
+				}
+			}
+		}
+	}
+	return true;
+}
+
+SCRIPT_API(GetPlayerCustomVehicles, bool(IPlayer& player))
+{
+	IPlayerCustomModelsData* data = queryExtension<IPlayerCustomModelsData>(player);
+	return data != nullptr && data->supportsCustomVehicles();
+}

@@ -12,7 +12,10 @@
 #include <netcode.hpp>
 #include <httplib.h>
 #include <ghc/filesystem.hpp>
+#include <Server/Components/Actors/actors.hpp>
+#include <Server/Components/Vehicles/vehicles.hpp>
 #include "crc32.hpp"
+#include "lazy_skins.hpp"
 #include <regex>
 #include <shared_mutex>
 #include <algorithm>
@@ -20,6 +23,7 @@
 #include "utils.hpp"
 
 static auto rAddCharModel = std::regex(R"(AddCharModel\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
+static auto rAddCustomVehicle = std::regex(R"(AddCustomVehicle\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
 static auto rAddSimpleModel = std::regex(R"(AddSimpleModel\s*\(\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*\)\s*;*)");
 static auto rAddSimpleModelTimed = std::regex(R"(AddSimpleModelTimed\s*\(\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(-\d+)\s*,\s*\"(.+)\"\s*,\s*\"(.+)\"\s*,\s*(\d+)\s*,\s*(\d+)\s*\)\s*;*)");
 static auto rUri = std::regex("[A-Za-z0-9-._~:/?#\\[\\]@!$&'()*+,;=]+"); // very loose interpretation of rfc3986
@@ -81,7 +85,9 @@ public:
 		modelInfo.timeOff = timeOff_;
 	}
 
-	const int32_t getId() { return newId_; }
+	const int32_t getId() const { return newId_; }
+	ModelType getType() const { return type_; }
+	int32_t getBaseId() const { return baseId_; }
 };
 
 class WebServer
@@ -264,6 +270,10 @@ class PlayerCustomModelsData final : public IPlayerCustomModelsData
 private:
 	IPlayer& player;
 	uint32_t skin_ = 0;
+	bool customVehicles_ = false;
+	LazySkins::Viewer lazySkins_;
+	bool hasModelList_ = false;
+	TimePoint lastCombat_;
 	std::pair<ModelDownloadType, uint32_t> requestedFile_;
 
 public:
@@ -283,6 +293,14 @@ public:
 		skin_ = skinModel;
 	}
 
+	LazySkins::Viewer& lazySkins() { return lazySkins_; }
+
+	void setHasModelList() { hasModelList_ = true; }
+	bool hasModelList() const { return hasModelList_; }
+
+	void setLastCombat(TimePoint time) { lastCombat_ = time; }
+	TimePoint getLastCombat() const { return lastCombat_; }
+
 	void setRequestedFile(ModelDownloadType type, uint32_t checksum)
 	{
 		requestedFile_ = { type, checksum };
@@ -299,9 +317,22 @@ public:
 		return true;
 	}
 
+	bool supportsCustomVehicles() const override
+	{
+		return customVehicles_;
+	}
+
+	void setSupportsCustomVehicles(bool supported) override
+	{
+		customVehicles_ = supported;
+	}
+
 	void reset() override
 	{
 		skin_ = 0;
+		customVehicles_ = false;
+		lazySkins_ = LazySkins::Viewer();
+		lastCombat_ = TimePoint();
 		requestedFile_ = { ModelDownloadType::NONE, 0 };
 	}
 
@@ -311,16 +342,18 @@ public:
 	}
 };
 
-class CustomModelsComponent final : public ICustomModelsComponent, public PlayerConnectEventHandler
+class CustomModelsComponent final : public ICustomModelsComponent, public PlayerConnectEventHandler, public PlayerShotEventHandler, public PlayerDamageEventHandler, public CoreEventHandler
 {
 private:
 	ICore* core = nullptr;
 	IPlayerPool* players = nullptr;
+	IActorsComponent* actors = nullptr;
 
 	WebServer* webServer = nullptr;
 
 	std::vector<ModelInfo*> storage;
 	FlatHashMap<uint32_t, uint16_t> baseModels;
+	FlatHashMap<int32_t, int32_t> customVehicleBases;
 	FlatHashMap<uint32_t, std::pair<ModelDownloadType, ModelInfo*>> checksums;
 
 	bool enabled = true;
@@ -331,6 +364,13 @@ private:
 	bool usingCdn = false;
 	uint16_t httpThreads = 50; // default max_players is 50
 	bool showCRCLogs = false;
+	bool lazySkins = false;
+	TimePoint nextLazyScan;
+
+	FlatHashMap<int32_t, ModelInfo*> lazySkinModels;
+
+	static constexpr Milliseconds LAZY_SCAN_INTERVAL = Milliseconds(250);
+	static constexpr Milliseconds LAZY_COMBAT_COOLDOWN = Milliseconds(8000);
 
 	DefaultEventDispatcher<PlayerModelsEventHandler> eventDispatcher;
 
@@ -392,15 +432,140 @@ private:
 
 		bool onReceive(IPlayer& peer, NetworkBitStream& bs) override
 		{
+			NetCode::RPC::DownloadCompleted dlcompleted;
+			PlayerCustomModelsData* data = self.lazySkins ? queryExtension<PlayerCustomModelsData>(peer) : nullptr;
+			if (data != nullptr)
+			{
+				int32_t skin = 0;
+				const auto finish = data->lazySkins().onFinish(skin);
+				if (finish != LazySkins::Viewer::Finish::Gamemode)
+				{
+					PacketHelper::send(dlcompleted, peer);
+					syncWorld(peer, *data);
+					if (finish == LazySkins::Viewer::Finish::SkinReady)
+					{
+						self.refreshWearers(peer, skin);
+						self.core->logLn(LogLevel::Debug, "[artwork:lazy] Player %d has skin %d", peer.getID(), skin);
+					}
+					return true;
+				}
+			}
+
 			self.eventDispatcher.dispatch(
 				&PlayerModelsEventHandler::onPlayerFinishedDownloading,
 				peer);
 
-			NetCode::RPC::DownloadCompleted dlcompleted;
 			PacketHelper::send(dlcompleted, peer);
 			return true;
 		}
 	} finishDownloadHandler;
+
+	/// Sees every world change the server sends, except the ones made here (sent without events).
+	struct WorldChangeHandler : public SingleNetworkOutEventHandler
+	{
+		CustomModelsComponent& self;
+
+		WorldChangeHandler(CustomModelsComponent& component)
+			: self(component)
+		{
+		}
+
+		bool onSend(IPlayer* peer, NetworkBitStream& bs) override
+		{
+			if (peer == nullptr || !self.isLazyViewer(*peer))
+			{
+				return true;
+			}
+			PlayerCustomModelsData* data = queryExtension<PlayerCustomModelsData>(*peer);
+			NetCode::RPC::SetPlayerVirtualWorld setWorld;
+			const bool valid = bs.readINT32(setWorld.worldId);
+			bs.resetReadPointer();
+			return data == nullptr || !valid || !data->lazySkins().holdWorldChange(lazyNow(), setWorld.worldId);
+		}
+	} worldChangeHandler;
+
+	static LazySkins::Millis lazyNow()
+	{
+		return duration_cast<Milliseconds>(Time::now().time_since_epoch()).count();
+	}
+
+	bool isLazyViewer(IPlayer& player) const
+	{
+		return lazySkins && !player.isBot() && player.getClientVersion() == ClientVersion::ClientVersion_SAMP_03DL;
+	}
+
+	static void sendWorlds(IPlayer& player, const std::vector<int32_t>& worlds)
+	{
+		for (const int32_t world : worlds)
+		{
+			NetCode::RPC::SetPlayerVirtualWorld setWorld;
+			setWorld.worldId = world;
+			NetworkBitStream bs;
+			setWorld.write(bs);
+			player.sendRPC(NetCode::RPC::SetPlayerVirtualWorld::PacketID, Span<uint8_t>(bs.GetData(), bs.GetNumberOfBitsUsed()), NetCode::RPC::SetPlayerVirtualWorld::PacketChannel, false);
+		}
+	}
+
+	static void syncWorld(IPlayer& player, PlayerCustomModelsData& data)
+	{
+		sendWorlds(player, data.lazySkins().syncWorld(lazyNow(), player.getVirtualWorld()));
+	}
+
+	static void announce(IPlayer& player, const ModelInfo& model, uint32_t index)
+	{
+		NetCode::RPC::ModelRequest modelInfo(index, index + 1);
+		model.write(modelInfo);
+		PacketHelper::send(modelInfo, player);
+	}
+
+	static int32_t customSkinOf(IPlayer& player)
+	{
+		const auto* data = queryExtension<PlayerCustomModelsData>(player);
+		return data ? static_cast<int32_t>(data->getCustomSkin()) : 0;
+	}
+
+	/// The client drew the base skin while the model was missing and does not change it by itself.
+	void refreshWearers(IPlayer& viewer, int32_t skin)
+	{
+		for (IPlayer* wearer : players->entries())
+		{
+			if (customSkinOf(*wearer) != skin || (wearer != &viewer && !wearer->isStreamedInForPlayer(viewer)))
+			{
+				continue;
+			}
+			NetCode::RPC::SetPlayerSkin setSkin;
+			setSkin.PlayerID = wearer->getID();
+			setSkin.Skin = wearer->getSkin();
+			setSkin.isDL = true;
+			// The client ignores a skin it believes the player already wears, so step through the base skin.
+			setSkin.CustomSkin = 0;
+			PacketHelper::send(setSkin, viewer);
+			setSkin.CustomSkin = skin;
+			PacketHelper::send(setSkin, viewer);
+		}
+		if (actors)
+		{
+			for (IActor* actor : *actors)
+			{
+				if (actor->getSkin() == skin && actor->isStreamedInForPlayer(viewer))
+				{
+					actor->streamOutForPlayer(viewer);
+					actor->streamInForPlayer(viewer);
+				}
+			}
+		}
+	}
+
+	/// A download round may open a dialog on the client, so never start one while the viewer drives or fights.
+	static bool isSafeToDownload(IPlayer& player, const PlayerCustomModelsData& data, TimePoint now)
+	{
+		auto* vehicle = queryExtension<IPlayerVehicleData>(player);
+		if (vehicle && vehicle->getVehicle())
+		{
+			return false;
+		}
+		return now - data.getLastCombat() >= LAZY_COMBAT_COOLDOWN;
+	}
 
 public:
 	StringView componentName() const override
@@ -416,6 +581,7 @@ public:
 	CustomModelsComponent()
 		: requestDownloadLinkHandler(*this)
 		, finishDownloadHandler(*this)
+		, worldChangeHandler(*this)
 	{
 	}
 
@@ -430,6 +596,16 @@ public:
 		NetCode::RPC::RequestDFF::removeEventHandler(*core, &requestDownloadLinkHandler);
 		NetCode::RPC::FinishDownload::removeEventHandler(*core, &finishDownloadHandler);
 		players->getPlayerConnectDispatcher().removeEventHandler(this);
+		if (lazySkins)
+		{
+			for (INetwork* network : core->getNetworks())
+			{
+				network->getPerRPCOutEventDispatcher().removeEventHandler(&worldChangeHandler, NetCode::RPC::SetPlayerVirtualWorld::PacketID);
+			}
+			players->getPlayerShotDispatcher().removeEventHandler(this);
+			players->getPlayerDamageDispatcher().removeEventHandler(this);
+			core->getEventDispatcher().removeEventHandler(this);
+		}
 
 		if (webServer)
 		{
@@ -448,6 +624,7 @@ public:
 			config.setInt("artwork.port", modelsPort);
 			config.setString("artwork.web_server_bind", webServerBindAddress);
 			config.setBool("artwork.show_crc_logs", showCRCLogs);
+			config.setBool("artwork.lazy_skins", lazySkins);
 		}
 		else
 		{
@@ -485,6 +662,10 @@ public:
 			{
 				config.setBool("artwork.show_crc_logs", showCRCLogs);
 			}
+			if (config.getType("artwork.lazy_skins") == ConfigOptionType_None)
+			{
+				config.setBool("artwork.lazy_skins", lazySkins);
+			}
 		}
 	}
 
@@ -507,6 +688,19 @@ public:
 
 		if (!enabled)
 			return;
+
+		lazySkins = *core->getConfig().getBool("artwork.lazy_skins");
+		if (lazySkins)
+		{
+			for (INetwork* network : core->getNetworks())
+			{
+				network->getPerRPCOutEventDispatcher().addEventHandler(&worldChangeHandler, NetCode::RPC::SetPlayerVirtualWorld::PacketID);
+			}
+			players->getPlayerShotDispatcher().addEventHandler(this);
+			players->getPlayerDamageDispatcher().addEventHandler(this);
+			core->getEventDispatcher().addEventHandler(this);
+			core->logLn(LogLevel::Message, "[artwork:info] Custom skins download on demand (artwork.lazy_skins)");
+		}
 
 		// Attempt to create models folder.
 		try
@@ -540,6 +734,19 @@ public:
 		}
 	}
 
+	void onInit(IComponentList* components) override
+	{
+		actors = components->queryComponent<IActorsComponent>();
+	}
+
+	void onFree(IComponent* component) override
+	{
+		if (component == actors)
+		{
+			actors = nullptr;
+		}
+	}
+
 	void loadArtConfig()
 	{
 		std::ifstream artconfig { modelsPath + "/artconfig.txt" };
@@ -554,6 +761,10 @@ public:
 				if (std::regex_match(line, match, rAddCharModel))
 				{
 					addCustomModel(ModelType::Skin, std::atoi(match[2].str().c_str()), std::atoi(match[1].str().c_str()), match[3].str(), match[4].str());
+				}
+				else if (std::regex_match(line, match, rAddCustomVehicle))
+				{
+					addCustomModel(ModelType::Vehicle, std::atoi(match[2].str().c_str()), std::atoi(match[1].str().c_str()), match[3].str(), match[4].str());
 				}
 				else if (std::regex_match(line, match, rAddSimpleModel))
 				{
@@ -636,6 +847,8 @@ public:
 			return false;
 		else if (type == ModelType::Object && !(id >= MIN_CUSTOM_OBJECT_ID && id <= MAX_CUSTOM_OBJECT_ID))
 			return false;
+		else if (type == ModelType::Vehicle && (!(id >= MIN_CUSTOM_VEHICLE_ID && id <= MAX_CUSTOM_VEHICLE_ID) || baseId < 400 || baseId > 611))
+			return false;
 		else if (baseModels.find(id) != baseModels.end())
 		{
 			// Sadly this error will be displayed on gmx. Dunno what do about it.
@@ -669,16 +882,46 @@ public:
 		if (!model)
 			return false;
 
-		auto size = storage.size() - 1;
-		NetCode::RPC::ModelRequest modelInfo(size - 1, size);
-		model->write(modelInfo);
-
-		for (IPlayer* player : players->entries())
+		if (lazySkins && type == ModelType::Skin)
 		{
-			if (player->getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
-				continue;
+			lazySkinModels.emplace(id, model);
+		}
+		else if (lazySkins && type == ModelType::Object)
+		{
+			// Lazy skins give every client its own indexes. A client that has not joined yet gets the model with its list.
+			for (IPlayer* player : players->entries())
+			{
+				auto* data = isLazyViewer(*player) ? queryExtension<PlayerCustomModelsData>(*player) : nullptr;
+				if (data && data->hasModelList())
+				{
+					announce(*player, *model, data->lazySkins().takeIndex());
+				}
+			}
+		}
+		else if (type != ModelType::Vehicle)
+		{
+			size_t dlCount = 0;
+			for (const auto* entry : storage)
+			{
+				if (entry && entry->getType() != ModelType::Vehicle)
+					++dlCount;
+			}
+			const auto idx = dlCount > 0 ? dlCount - 1 : 0;
+			NetCode::RPC::ModelRequest modelInfo(idx, dlCount);
+			model->write(modelInfo);
 
-			PacketHelper::send(modelInfo, *player);
+			for (IPlayer* player : players->entries())
+			{
+				if (player->getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
+					continue;
+
+				PacketHelper::send(modelInfo, *player);
+			}
+		}
+		else
+		{
+			customVehicleBases.emplace(id, baseId);
+			core->logLn(LogLevel::Message, "[artwork:info] Registered custom vehicle %d (base %d): %.*s / %.*s", id, baseId, PRINT_VIEW(dffName), PRINT_VIEW(txdName));
 		}
 
 		baseModels.emplace(id, baseId);
@@ -728,12 +971,30 @@ public:
 		if (player.getClientVersion() != ClientVersion::ClientVersion_SAMP_03DL)
 			return;
 
-		const auto modelsCount = storage.size();
-		for (auto i = 0; i != modelsCount; ++i)
+		const auto isInJoinList = [this](const ModelInfo* entry)
 		{
-			NetCode::RPC::ModelRequest modelInfo(i, modelsCount);
-			storage[i]->write(modelInfo);
+			return entry && entry->getType() != ModelType::Vehicle && !(lazySkins && entry->getType() == ModelType::Skin);
+		};
+		size_t dlModelsCount = 0;
+		for (const auto* entry : storage)
+		{
+			if (isInJoinList(entry))
+				++dlModelsCount;
+		}
+		size_t sentIdx = 0;
+		for (const auto* entry : storage)
+		{
+			if (!isInJoinList(entry))
+				continue;
+			NetCode::RPC::ModelRequest modelInfo(sentIdx++, dlModelsCount);
+			entry->write(modelInfo);
 			PacketHelper::send(modelInfo, player);
+		}
+
+		if (auto* data = queryExtension<PlayerCustomModelsData>(player))
+		{
+			data->setHasModelList();
+			data->lazySkins().join(dlModelsCount, player.getVirtualWorld());
 		}
 
 		// If client reconnected (lost connection to the server) let's force it to download files if there are any.
@@ -742,6 +1003,140 @@ public:
 		PacketHelper::send(setWorld, player);
 		setWorld.worldId--;
 		PacketHelper::send(setWorld, player);
+	}
+
+	/// Starts skin downloads: every lazy skin worn by the viewer, or by a player or actor streamed in for them.
+	void onTick(Microseconds elapsed, TimePoint now) override
+	{
+		if (now < nextLazyScan)
+		{
+			return;
+		}
+		nextLazyScan = now + LAZY_SCAN_INTERVAL;
+
+		std::vector<std::pair<IPlayer*, int32_t>> wearers;
+		for (IPlayer* player : players->entries())
+		{
+			const int32_t skin = customSkinOf(*player);
+			if (lazySkinModels.count(skin))
+			{
+				wearers.emplace_back(player, skin);
+			}
+		}
+		std::vector<std::pair<IActor*, int32_t>> actorWearers;
+		if (actors)
+		{
+			for (IActor* actor : *actors)
+			{
+				if (lazySkinModels.count(actor->getSkin()))
+				{
+					actorWearers.emplace_back(actor, actor->getSkin());
+				}
+			}
+		}
+
+		const LazySkins::Millis nowMs = lazyNow();
+		std::vector<int32_t> needed;
+		for (IPlayer* viewer : players->entries())
+		{
+			auto* data = isLazyViewer(*viewer) ? queryExtension<PlayerCustomModelsData>(*viewer) : nullptr;
+			if (data == nullptr)
+			{
+				continue;
+			}
+
+			data->lazySkins().expire(nowMs);
+			syncWorld(*viewer, *data);
+
+			if (!isSafeToDownload(*viewer, *data, now))
+			{
+				continue;
+			}
+
+			needed.clear();
+			const int32_t own = customSkinOf(*viewer);
+			if (lazySkinModels.count(own))
+			{
+				needed.push_back(own);
+			}
+			// Streaming follows the viewer's own updates, and a client downloading outside world 0 sends none: right after a
+			// world change it still lists everyone in the old world.
+			const auto isNear = [viewer](const auto& wearer)
+			{
+				const int world = wearer.getVirtualWorld(); // -1: an actor in every world
+				return (world == viewer->getVirtualWorld() || world == -1) && wearer.isStreamedInForPlayer(*viewer);
+			};
+			for (const auto& [wearer, skin] : wearers)
+			{
+				if (isNear(*wearer))
+				{
+					needed.push_back(skin);
+				}
+			}
+			for (const auto& [actor, skin] : actorWearers)
+			{
+				if (isNear(*actor))
+				{
+					needed.push_back(skin);
+				}
+			}
+
+			const auto download = data->lazySkins().begin(nowMs, needed);
+			if (download.announce)
+			{
+				announce(*viewer, *lazySkinModels[download.skin], download.index);
+			}
+			sendWorlds(*viewer, download.worlds);
+		}
+	}
+
+	bool onPlayerShotMissed(IPlayer& player, const PlayerBulletData& bulletData) override
+	{
+		noteCombat(player);
+		return true;
+	}
+
+	bool onPlayerShotPlayer(IPlayer& player, IPlayer& target, const PlayerBulletData& bulletData) override
+	{
+		noteCombat(player);
+		noteCombat(target);
+		return true;
+	}
+
+	bool onPlayerShotVehicle(IPlayer& player, IVehicle& target, const PlayerBulletData& bulletData) override
+	{
+		noteCombat(player);
+		return true;
+	}
+
+	bool onPlayerShotObject(IPlayer& player, IObject& target, const PlayerBulletData& bulletData) override
+	{
+		noteCombat(player);
+		return true;
+	}
+
+	bool onPlayerShotPlayerObject(IPlayer& player, IPlayerObject& target, const PlayerBulletData& bulletData) override
+	{
+		noteCombat(player);
+		return true;
+	}
+
+	void onPlayerTakeDamage(IPlayer& player, IPlayer* from, float amount, unsigned weapon, BodyPart part) override
+	{
+		noteCombat(player);
+	}
+
+	void onPlayerGiveDamage(IPlayer& player, IPlayer& to, float amount, unsigned weapon, BodyPart part) override
+	{
+		noteCombat(player);
+	}
+
+	static void noteCombat(IPlayer& player)
+	{
+		if (auto* data = queryExtension<PlayerCustomModelsData>(player))
+		{
+			data->setLastCombat(Time::now());
+		}
 	}
 
 	IEventDispatcher<PlayerModelsEventHandler>& getEventDispatcher() override
@@ -790,6 +1185,17 @@ public:
 			return true;
 		}
 		return false;
+	}
+
+	int32_t getCustomVehicleBaseModel(int32_t modelId) const override
+	{
+		const auto itr = customVehicleBases.find(modelId);
+		return itr != customVehicleBases.end() ? itr->second : 0;
+	}
+
+	bool isValidCustomVehicleModel(int32_t modelId) const override
+	{
+		return customVehicleBases.find(modelId) != customVehicleBases.end();
 	}
 };
 

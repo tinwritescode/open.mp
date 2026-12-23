@@ -8,8 +8,22 @@
 
 #include "vehicle.hpp"
 #include "vehicles_impl.hpp"
+#include <Server/Components/CustomModels/custommodels.hpp>
 #include <Server/Components/Vehicles/vehicle_components.hpp>
 #include <Server/Components/Vehicles/vehicle_seats.hpp>
+
+int Vehicle::getBaseModel() const
+{
+	if (pool)
+	{
+		const int base = pool->resolveBaseModel(spawnData.modelID);
+		if (base != 0)
+		{
+			return base;
+		}
+	}
+	return spawnData.modelID;
+}
 
 void Vehicle::streamInForPlayer(IPlayer& player)
 {
@@ -33,15 +47,19 @@ void Vehicle::streamInForPlayer(IPlayer& player)
 
 	respawning = false;
 
+	const int baseModel = getBaseModel();
+	const IPlayerCustomModelsData* cmData = queryExtension<IPlayerCustomModelsData>(player);
+	const bool streamCustomModel = (spawnData.modelID != baseModel) && cmData != nullptr && cmData->supportsCustomVehicles();
+
 	NetCode::RPC::StreamInVehicle streamIn;
 	streamIn.VehicleID = poolID;
-	streamIn.ModelID = spawnData.modelID;
+	streamIn.ModelID = streamCustomModel ? spawnData.modelID : baseModel;
 	streamIn.Position = pos;
 
 	streamIn.Angle = rot.ToEuler().z;
 
 	// Trains should always be streamed with default rotation.
-	if (spawnData.modelID == 537 || spawnData.modelID == 538 || spawnData.modelID == 449)
+	if (baseModel == 537 || baseModel == 538 || baseModel == 449)
 	{
 		streamIn.Angle = spawnData.zRotation;
 	}
@@ -184,7 +202,8 @@ bool Vehicle::updateFromDriverSync(const VehicleDriverSyncPacket& vehicleSync, I
 	hydraThrustAngle = vehicleSync.HydraThrustAngle;
 	trainSpeed = vehicleSync.TrainSpeed;
 
-	if (spawnData.modelID == 538 || spawnData.modelID == 537)
+	const int baseModel = getBaseModel();
+	if (baseModel == 538 || baseModel == 537)
 	{
 		for (IVehicle* vehicle : carriages)
 		{
@@ -385,7 +404,7 @@ bool Vehicle::updateFromPassengerSync(const VehiclePassengerSyncPacket& passenge
 		return false;
 	}
 	// Only do heavy processing if switching vehicle or switching between driver and passenger
-	int passengerSeats = Impl::getVehiclePassengerSeats(getModel());
+	int passengerSeats = Impl::getVehiclePassengerSeats(getBaseModel());
 	// TODO: Deal with two players in the same seat.
 	// TODO: Detect fast switching cheats.
 	if (passengerSeats == 0xFF || passengerSync.SeatID < 1 || passengerSync.SeatID > passengerSeats)
@@ -505,7 +524,7 @@ void Vehicle::addComponent(int component)
 		return;
 	}
 
-	if (!isValidComponentForVehicleModel(spawnData.modelID, component))
+	if (!isValidComponentForVehicleModel(getBaseModel(), component))
 	{
 		return;
 	}
