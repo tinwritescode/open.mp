@@ -4,9 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag (e.g. v1.6.7.3218-gtavlc.1)
+        description: New release tag, one that does not exist yet (e.g. v1.6.7.3218-gtavlc.2)
         required: true
-        default: v1.6.7.3218-gtavlc.1
   push:
     tags:
       - "v*-gtavlc.*"
@@ -23,6 +22,22 @@ jobs:
           clean: true
           submodules: recursive
           fetch-depth: 0
+
+      - name: Refuse a tag that is already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          # The game repo pins a release by tag and SHA-256, so its files must never change.
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "::error::$RELEASE_TAG is already released. Use a new tag."
+            exit 1
+          fi
+
+      - name: Test the on-demand skin logic
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -o /tmp/lazy_skins_test Tools/lazy_skins_test.cpp
+          /tmp/lazy_skins_test
 
       - name: Set ownership
         run: chown -R $(id -u):$(id -g) "$PWD"
@@ -70,20 +85,16 @@ jobs:
           sha256sum "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" > "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256"
           cat "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256"
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" \
-              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" \
-              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256" --clobber
-          else
-            gh release create "$RELEASE_TAG" \
-              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" \
-              "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256" \
-              --title "GTAVLC open.mp $RELEASE_TAG (AddCustomVehicle)" \
-              --notes "Fork of open.mp v1.6.7.3218 adding ABI-safe AddCustomVehicle (30001..35000) with graceful baseid fallback for non-capable clients."
-          fi
+          gh release create "$RELEASE_TAG" \
+            "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz" \
+            "$GITHUB_WORKSPACE/open.mp-linux-x86.tar.gz.sha256" \
+            --target "$GITHUB_SHA" \
+            --prerelease \
+            --title "GTAVLC open.mp $RELEASE_TAG" \
+            --notes "Fork of open.mp v1.6.7.3218 with custom vehicles (AddCustomVehicle, 30001..35000) and on-demand custom skins (artwork.lazy_skins, off by default). Built from $GITHUB_SHA."
