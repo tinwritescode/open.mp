@@ -34,10 +34,10 @@ jobs:
             exit 1
           fi
 
-      - name: Test the on-demand skin logic
+      - name: Test the on-demand model logic
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -o /tmp/lazy_skins_test Tools/lazy_skins_test.cpp
-          /tmp/lazy_skins_test
+          g++ -std=c++17 -Wall -Wextra -Werror -o /tmp/lazy_models_test Tools/lazy_models_test.cpp
+          /tmp/lazy_models_test
 
       - name: Set ownership
         run: chown -R $(id -u):$(id -g) "$PWD"
@@ -97,4 +97,4 @@ jobs:
             --target "$GITHUB_SHA" \
             --prerelease \
             --title "GTAVLC open.mp $RELEASE_TAG" \
-            --notes "Fork of open.mp v1.6.7.3218 with custom vehicles (AddCustomVehicle, 30001..35000) and on-demand custom skins (artwork.lazy_skins, off by default). Built from $GITHUB_SHA."
+            --notes "Fork of open.mp v1.6.7.3218 with custom vehicles (AddCustomVehicle, 30001..35000) and on-demand custom skins and objects (artwork.lazy_skins and artwork.lazy_objects, off by default). Built from $GITHUB_SHA."
